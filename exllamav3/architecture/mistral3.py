@@ -25,6 +25,9 @@ from ..modules.attn import prepare_for_attn
 from ..tokenizer import Tokenizer, MMEmbedding
 from types import SimpleNamespace
 from PIL import Image
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    from .ministral3 import Ministral3Config
 
 class Mistral3Config(Config):
     arch_string = "Mistral3ForConditionalGeneration"
@@ -98,8 +101,14 @@ class Mistral3Config(Config):
 
         # Vision preprocessor
         prep_path = os.path.join(self.directory, "preprocessor_config.json")
-        with open(prep_path, encoding = "utf8") as f:
+        if os.path.exists(prep_path):
+            with open(prep_path, encoding = "utf8") as f:
                 read_prep_config = json.load(f)
+        else:
+            prep_path = os.path.join(self.directory, "processor_config.json")
+            with open(prep_path, encoding = "utf8") as f:
+                read_prep_config = json.load(f)
+                read_prep_config = read_prep_config["image_processor"]
         image_processor_type = read_dict(read_prep_config, str, ["image_processor_type"], no_default)
         assert image_processor_type in ["PixtralImageProcessor", "PixtralImageProcessorFast"], \
             f"Wrong image processor type: {image_processor_type}"
@@ -120,7 +129,7 @@ class Mistral3Model(Model):
 
     def __init__(
         self,
-        config: Mistral3Config,
+        config: Mistral3Config | Ministral3Config,
         key_prefix = "language_model.",
         **kwargs
     ):
