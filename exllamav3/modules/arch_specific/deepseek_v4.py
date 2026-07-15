@@ -89,6 +89,10 @@ class CacheLayer_DSV4(CacheLayer):
         pass
 
     @override
+    def update_kv_direct(self, cache_seqlens, block_table, k, v, length):
+        pass                    # inert: the sparse attention writes its own buffers, not paged K/V
+
+    @override
     def copy_page(self, source, from_page: int, to_page: int, num_tokens: int):
         pass                    # no prefix reuse in the bsz=1 path
 
