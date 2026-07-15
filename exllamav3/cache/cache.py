@@ -143,9 +143,13 @@ class Cache:
         self.num_layers = len(cl)
         self.layers = {}
         for attn in cl:
+            # An architecture whose KV state does not fit the paged flash-attention cache (e.g.
+            # DeepSeek-V4's windowed + compressed + stateful-compressor attention) can name its own
+            # cache layer type on the module; it overrides the requested/default one for that module.
+            lt = getattr(attn, "cache_layer_type", None) or self.layer_type
             for instance in self.model.get_layer_instances(attn.layer_idx):
                 self.layers[instance] = \
-                    self.layer_type(self.config, attn, id(self), self.max_num_tokens, **kwargs)
+                    lt(self.config, attn, id(self), self.max_num_tokens, **kwargs)
 
         # Attach recurrent (SWA/linear-attn) layers
         self.num_slots = max_batch_size

@@ -906,9 +906,15 @@ class Job:
         # Hash full pages of input IDs
         all_unique_hashes = set()
         all_unique_pages = 0
+        no_kv_reuse = self.generator.model.caps.get("no_kv_reuse", False)
         for seq in self.sequences:
             unique_hashes, unique_pages = seq.prepare(self.prefix_token is not None, self.max_rq_tokens)
-            if self.generator.mtp_draft:
+            if no_kv_reuse:
+                # The model rebuilds per-layer state by replaying the prompt from position 0, so no
+                # prefix page may be reused: cap reuse to zero and count every page as fresh.
+                seq.max_cached_pages = 0
+                all_unique_pages += unique_pages + len(seq.page_hashes)
+            elif self.generator.mtp_draft:
                 seq.max_cached_pages = max(0, (len(seq.sequence_ids) - 2) // PAGE_SIZE)
                 cached_hashes = seq.page_hashes[:seq.max_cached_pages]
                 omitted_pages = len(seq.page_hashes) - len(cached_hashes)
@@ -1031,9 +1037,15 @@ class Job:
             # Special case for partial last page, check if there's a page anywhere in the cache that
             # partially matches, then copy keys/values from there. Skip this step for recurrent models
             # since the recurrent checkpoint will always be on a page boundary
+            # Partial-page (token-level) prefix reuse: copies matched K/V from another page and
+            # advances kv_position without a forward pass, which would leave start_pos non-page-
+            # aligned and the in-module attention state missing those tokens. Disabled for models
+            # that rebuild their state by replaying the prompt (see no_kv_reuse cap).
+            no_kv_reuse = self.generator.model.caps.get("no_kv_reuse", False)
             p0 = prefill_start // PAGE_SIZE
             p1 = prefill_end // PAGE_SIZE
-            if prefill_start == p0 * PAGE_SIZE and self.generator.recurrent_cache is None:
+            if prefill_start == p0 * PAGE_SIZE and self.generator.recurrent_cache is None \
+                    and not no_kv_reuse:
                 prev_hash = None if p0 == 0 else seq.allocated_pages[p0 - 1].phash
                 best_match = 0
                 best_match_page = None

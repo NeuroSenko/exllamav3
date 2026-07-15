@@ -15,11 +15,16 @@ MAX_DEFERRED_LOAD_CHUNK = 2*1024**2
 
 def convert_dtype(dt: str):
     if dt == "I32": return torch.int, np.int32, 4
+    elif dt == "I64": return torch.long, np.int64, 8
     elif dt == "I16": return torch.short, np.int16, 2
     elif dt == "F16": return torch.float16, np.float16, 2
     elif dt == "BF16": return torch.bfloat16, np.float16, 2
     elif dt == "F32": return torch.float, np.float32, 4
     elif dt == "F8_E4M3": return torch.float8_e4m3fn, np.int8, 1
+    # DeepSeek-V4: e8m0 block scales; I8 holds two packed e2m1 (fp4) values per byte
+    # (see util/dsv4.py)
+    elif dt == "F8_E8M0": return torch.float8_e8m0fnu, np.int8, 1
+    elif dt == "I8": return torch.int8, np.int8, 1
     elif dt == "U8": return torch.uint8, np.uint8, 1
     else:
         raise ValueError(f"Unknown dtype {dt}")

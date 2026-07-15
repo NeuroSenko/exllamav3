@@ -41,19 +41,25 @@ def _tensor_bytes_view(t: torch.Tensor) -> memoryview:
     assert t.device.type == "cpu", "Tensor must be CPU"
     assert t.is_contiguous(), "Tensor must be contiguous"
 
+    nbytes = _tensor_nbytes(t)
+    byte_off = int(t.storage_offset() * t.element_size())
+
     try:
-        us = t.untyped_storage()
-        mv = memoryview(us).cast("B")
-        byte_off = int(t.storage_offset() * t.element_size())
-        nbytes = _tensor_nbytes(t)
-        return mv[byte_off : byte_off + nbytes]
+        mv = memoryview(t.untyped_storage()).cast("B")
+        # An UntypedStorage does not always expose its bytes: on current torch, memoryview() of one
+        # yields a single-byte buffer instead of raising, and the slice below then silently
+        # truncates to one byte. Every read through this path would fail (or worse, a write would
+        # emit one byte), so check the length rather than trusting the buffer protocol.
+        if len(mv) >= byte_off + nbytes:
+            return mv[byte_off : byte_off + nbytes]
     except TypeError:
-        if t.dtype is torch.bfloat16:
-            arr_u8 = t.view(torch.uint8).numpy()  # zero-copy
-            return memoryview(arr_u8)             # already bytes
-        else:
-            arr = t.numpy()  # zero-copy view for CPU contiguous tensors
-            return memoryview(arr).cast("B")
+        pass
+
+    # Fall back to a uint8 view of the tensor itself, which is still zero-copy. The cast is what
+    # flattens it to bytes: len() of a memoryview over a multi-dimensional buffer is its first
+    # dimension, not its size.
+    u8 = t if t.dtype == torch.uint8 else t.view(torch.uint8)
+    return memoryview(u8.numpy()).cast("B")
 
 
 def _read_exact(f: io.BufferedReader, n: int) -> bytes:

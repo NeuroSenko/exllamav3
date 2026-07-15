@@ -151,7 +151,64 @@ class Linear(Module):
         return weight.view(ws).half()
 
 
+    def load_dsv4(self, key: str) -> bool:
+        """DeepSeek-V4 weight formats: "<key>.scale" alongside "<key>.weight".
+
+        Two layouts, told apart by the weight dtype:
+          float8_e4m3  + e8m0 scale, 128x128 blocks   (attention, shared experts)
+          int8 (packed e2m1) + e8m0 scale per 32 along K   (routed experts)
+
+        Dequantized to fp16 before any slicing/transposing, so frange still selects rows of the
+        logical [out, in] matrix (used to split the grouped o_lora projection into its groups).
+        """
+        from ..util.dsv4 import dequant_fp8_block, dequant_fp4
+
+        stc = self.config.stc
+        weight = stc.get_tensor(key + ".weight", self.device, no_defer = True)
+        scale = stc.get_tensor(key + ".dsv4_scale", self.device, no_defer = True)
+
+        if weight.dtype == torch.int8:
+            weight = dequant_fp4(weight, scale, torch.half)
+        elif weight.dtype == torch.float8_e4m3fn:
+            weight = dequant_fp8_block(weight, scale, torch.half)
+        else:
+            # Already dequantized: an unquantized Linear that has been through the converter is
+            # stored as a plain fp16 weight, while the original ".dsv4_scale" is still visible in
+            # the source collection. Let the standard fp16 path handle it.
+            return False
+
+        if self.frange is not None:
+            assert self.frange_dim == 0, "DeepSeek-V4 slicing only supports frange_dim=0"
+            weight = weight[self.frange[0] : self.frange[1]].contiguous()
+        weight = self.pad_out(weight)
+        if self.transposed_load:
+            weight = weight.T.contiguous()
+
+        self.inner = LinearFP16(
+            self.in_features,
+            self.out_features,
+            weight,
+            None,
+            self.full_in_features,
+            self.full_out_features,
+            self.first_in_feature,
+            self.first_out_feature,
+            self.out_dtype,
+            key = self.key
+        )
+        self.quant_type = "fp16"
+        return True
+
+
     def load_fp16(self, key: str | list[str]) -> bool:
+
+        if isinstance(key, str) and self.config.stc.has_tensor(key + ".dsv4_scale"):
+            if self.load_dsv4(key):
+                return True
+
+        if self.fkey and isinstance(self.fkey, str) and self.config.stc.has_tensor(self.fkey + ".dsv4_scale"):
+            if self.load_dsv4(self.fkey):
+                return True
 
         if self.config.stc.has_tensor_group(key, ["weight"]):
 

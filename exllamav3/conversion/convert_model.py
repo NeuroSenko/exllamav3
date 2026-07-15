@@ -518,11 +518,20 @@ def main(args, job_state):
     # Get initial state or resume state
     if use_reference_state:
         state = prepare_state(args, job_state, config, model, tokenizer)
-        original_input_ids = (
-            state.copy()
-            if job_state["next_module_idx"] == 0 else
-            [{} for _ in range(len(state))]
-        )
+        # Most architectures only need the input IDs at the embedding layer, so a resumed job
+        # normally leaves them empty. Architectures that route by token ID (DeepSeek-V4's hash
+        # layers) read them in every MoE forward, so they are checkpointed alongside the state.
+        import os
+        from safetensors.torch import save_file as _save_ids, load_file as _load_ids
+        ids_path = os.path.join(args["work_dir"], "cal_input_ids.safetensors")
+        if job_state["next_module_idx"] == 0:
+            original_input_ids = state.copy()
+            _save_ids({str(i): t.cpu().contiguous() for i, t in enumerate(original_input_ids)}, ids_path)
+        elif os.path.exists(ids_path):
+            d = _load_ids(ids_path)
+            original_input_ids = [d[str(i)] for i in range(len(state))]
+        else:
+            original_input_ids = [{} for _ in range(len(state))]
         quant_preserves = [{} for _ in range(len(state))]
     else:
         print(" -- Performing uncalibrated quantization")

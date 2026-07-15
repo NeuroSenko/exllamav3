@@ -494,7 +494,14 @@ class BlockSparseMLP(Module):
             case "std_bias": self.routing_fn = routing_std_bias
             case "ds3": self.routing_fn = routing_ds3
             case "dots": self.routing_fn = routing_dots
-            case _: raise ValueError(f"Unknown router type {router_type}")
+            case _:
+                # An architecture may supply its own routing function, with the same signature:
+                # (bsz, cfg, hidden, params) -> (selected_experts, routing_weights). DeepSeek-V4
+                # needs one (sqrt-softplus scoring, and token-id lookup on its hash layers).
+                if callable(router_type):
+                    self.routing_fn = router_type
+                else:
+                    raise ValueError(f"Unknown router type {router_type}")
 
         self.tp_reduce = False
 
