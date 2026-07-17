@@ -1063,10 +1063,14 @@ class Job:
             # aligned and the in-module attention state missing those tokens. Disabled for models
             # that rebuild their state by replaying the prompt (see no_kv_reuse cap).
             no_kv_reuse = self.generator.model.caps.get("no_kv_reuse", False)
+            # DSV4 paged reuse must stay page-aligned: the compressor only restarts on a block/page
+            # boundary, so the token-level partial-page copy (which leaves a non-aligned start_pos)
+            # is disabled for it -- full-page sharing already covers the reusable prefix.
+            page_aligned = self.generator.model.caps.get("dsv4_page_aligned_reuse", False)
             p0 = prefill_start // PAGE_SIZE
             p1 = prefill_end // PAGE_SIZE
             if prefill_start == p0 * PAGE_SIZE and self.generator.recurrent_cache is None \
-                    and not no_kv_reuse:
+                    and not no_kv_reuse and not page_aligned:
                 prev_hash = None if p0 == 0 else seq.allocated_pages[p0 - 1].phash
                 best_match = 0
                 best_match_page = None

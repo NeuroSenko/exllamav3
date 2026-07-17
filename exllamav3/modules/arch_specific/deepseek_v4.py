@@ -1619,7 +1619,8 @@ class DSV4Block(DSV4Base):
 
         # A one-token step past the first: the only case where attention has no data-dependent
         # shapes left, so the whole sublayer -- mixers and attention together -- is one graph.
-        if graphed and x.shape[1] == 1 and start_pos > 0 and self.attn.kv_cache is not None:
+        if graphed and x.shape[1] == 1 and start_pos > 0 and self.attn.kv_cache is not None \
+                and not self.attn.paged:
             self.pos_buf.fill_(start_pos)
             g = self._graph("attn_sub", self._attn_sublayer, self.attn.state_tensors)
             x = g(x)

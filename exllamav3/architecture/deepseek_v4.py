@@ -97,7 +97,15 @@ class DeepSeekV4Model(Model):
         # the generator skip that replay for cached pages, leaving the compressor state empty, so it
         # must be disabled: every request re-prefills its whole prompt (in page-aligned chunks, which
         # the attention handles). The compressed cache is tiny, so this costs little.
-        self.caps["no_kv_reuse"] = True
+        # DSV4_PAGED: the compressed state lives in the paged store (per physical page), so the
+        # generator's native token-id-hashed prefix reuse works directly -- full pages are shared by
+        # ref-count and the DSV4 forward reconstructs state from them. Native reuse must stay
+        # page-aligned (the compressor only restarts on a block/page boundary), so the token-level
+        # partial-page copy is blocked via dsv4_page_aligned_reuse. The custom append-only reuse is
+        # then redundant. When not paged, keep the old contiguous path (no_kv_reuse + dsv4_reuse).
+        paged = os.environ.get("DSV4_PAGED", "0") == "1"
+        self.caps["no_kv_reuse"] = not paged
+        self.caps["dsv4_page_aligned_reuse"] = paged
 
         # Append-only prefix reuse (dsv4_reuse cap): the running state IS restorable to a page
         # boundary of the *resident* sequence -- the compressed block caches are append-only, so a
@@ -105,7 +113,7 @@ class DeepSeekV4Model(Model):
         # accumulators. When a new request extends the resident sequence, the generator skips the
         # shared prefix's prefill and continues from the checkpoint, instead of replaying it. Only
         # the single-sequence, append-only case is handled; anything else falls back to full prefill.
-        self.caps["dsv4_reuse"] = os.environ.get("DSV4_REUSE", "1") != "0"   # kill switch for A/B
+        self.caps["dsv4_reuse"] = (not paged) and os.environ.get("DSV4_REUSE", "1") != "0"
         self._dsv4_ckpt_hashes = None    # resident sequence's page-hash prefix at the checkpoint
         self._dsv4_ckpt_pos = 0          # page-aligned position of the latest checkpoint
 
