@@ -1,5 +1,6 @@
 from __future__ import annotations
 from typing_extensions import override
+import os
 import torch
 
 from ..model.config import Config, no_default
@@ -104,7 +105,7 @@ class DeepSeekV4Model(Model):
         # accumulators. When a new request extends the resident sequence, the generator skips the
         # shared prefix's prefill and continues from the checkpoint, instead of replaying it. Only
         # the single-sequence, append-only case is handled; anything else falls back to full prefill.
-        self.caps["dsv4_reuse"] = True
+        self.caps["dsv4_reuse"] = os.environ.get("DSV4_REUSE", "1") != "0"   # kill switch for A/B
         self._dsv4_ckpt_hashes = None    # resident sequence's page-hash prefix at the checkpoint
         self._dsv4_ckpt_pos = 0          # page-aligned position of the latest checkpoint
 
