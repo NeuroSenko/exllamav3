@@ -977,6 +977,10 @@ class DSV4Attention(DSV4Base):
         self.win_raw = None
         self._reuse_ckpt = None    # latest append-only reuse snapshot (reuse_checkpoint/restore)
         self.paged = False         # native paging: forward reads/writes the paged store (alloc_paged)
+        # Position (exclusive) up to which the live module state is valid. A decode step that starts
+        # elsewhere did not continue this state -- the whole prompt was a prefix-reuse hit and no
+        # prefill chunk ran -- so it must reconstruct from pages first (see DSV4Block.forward).
+        self._live_pos = 0
 
     def load(self, device, **kwargs):
         self._load(device, {
@@ -1146,15 +1150,22 @@ class DSV4Attention(DSV4Base):
             self.indexer.compressor.kv_state.copy_(snap["i_kv"])
             self.indexer.compressor.score_state.copy_(snap["i_sc"])
 
-    def _gather_from_pages(self, bt: torch.Tensor, start_pos: int):
+    def _gather_from_pages(self, bt: torch.Tensor, start_pos: int, set_ring: bool = False):
         """Reconstruct the contiguous working state (window seed + compressed blocks + compressor
-        accumulator) for a prefill chunk at start_pos, reading from the paged store via block_table.
-        start_pos must be page-aligned. bsz=1."""
+        accumulator) at start_pos, reading from the paged store via block_table. start_pos must be
+        page-aligned. bsz=1.
+
+        A prefill chunk rebuilds the sliding-window ring buffer itself, so set_ring is False for it.
+        A decode step entered directly on reused pages (no prefill chunk ran -- the whole prompt was a
+        prefix-reuse hit) has no chance to rebuild the ring, so set_ring populates it here: at a page
+        boundary (a multiple of win) the window is chronological, so the ring is just the snapshot."""
         P, r, win = start_pos, self.ratio, self.window
         dev = self.pg_raw.device
         bt = bt.reshape(-1).to(dev)
         # window at page boundary P = last `window` raw tokens before P = snapshot of the prior page
         self.win_raw = self.pg_raw[bt[P // PAGE_SIZE - 1]].unsqueeze(0).contiguous()
+        if set_ring:
+            self.kv_cache[:1, :win] = self.win_raw
         if r:
             nb = P // r
             bp = torch.arange(nb, device = dev) * r
@@ -1407,6 +1418,7 @@ class DSV4Attention(DSV4Base):
             self.last_topk = torch.cat(topk, dim = 1) if len(topk) > 1 else topk[0]
         if paged:
             self._scatter_to_pages(pbt, start_pos, seqlen, kv)
+        self._live_pos = end_pos    # decode continues from here (see DSV4Block.forward)
         return torch.cat(out, dim = 1) if len(out) > 1 else out[0]
 
 
@@ -1655,12 +1667,18 @@ class DSV4Block(DSV4Base):
         if decode_step and self.attn.paged:
             # Native paging: run the same decode sublayer eagerly (graph capture is disabled because
             # persisting a completed page has data-dependent control flow), then scatter any page this
-            # step just filled. Decode continues the live ring/compressor state -- no gather.
+            # step just filled. Decode normally continues the live ring/compressor state -- no gather.
+            # But if this step does not continue that state (start_pos != _live_pos), the whole prompt
+            # was a prefix-reuse hit and no prefill chunk ran, so reconstruct the state from the reused
+            # pages first (start_pos is then a page boundary).
+            bt = params.get("block_table")
+            if bt is not None and start_pos != self.attn._live_pos:
+                self.attn._gather_from_pages(bt, start_pos, set_ring = True)
             self.pos_buf.fill_(start_pos)
             x = self._attn_sublayer(x)
-            bt = params.get("block_table")
             if bt is not None:
                 self.attn._scatter_to_pages(bt, start_pos, 1, None)
+            self.attn._live_pos = start_pos + 1
         elif graphed and decode_step:
             self.pos_buf.fill_(start_pos)
             g = self._graph("attn_sub", self._attn_sublayer, self.attn.state_tensors)
