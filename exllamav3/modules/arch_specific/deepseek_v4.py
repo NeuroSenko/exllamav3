@@ -1084,8 +1084,10 @@ class DSV4Attention(DSV4Base):
         self.num_pages = num_pages
         self.paged = True
         self._build_freqs(num_pages * P, device)
-        # raw KV per position -> the sliding window is gathered from here
-        self.pg_raw = torch.zeros(num_pages, P, self.head_dim, dtype = dtype, device = device)
+        # Sliding-window snapshot per page: the last `window` raw KV of each page. The window at a
+        # page boundary B is exactly the last `window` raw tokens before B, i.e. the snapshot of page
+        # B/PAGE - 1 -- so we never store raw KV for the whole sequence, only one window per page.
+        self.pg_raw = torch.zeros(num_pages, self.window, self.head_dim, dtype = dtype, device = device)
         if self.ratio:
             bpp = P // self.ratio                                  # compressed blocks per page
             self.pg_blk = torch.zeros(num_pages, bpp, self.head_dim, dtype = dtype, device = device)
@@ -1142,8 +1144,8 @@ class DSV4Attention(DSV4Base):
         P, r, win = start_pos, self.ratio, self.window
         dev = self.pg_raw.device
         bt = bt.reshape(-1).to(dev)
-        pos = torch.arange(P - win, P, device = dev)
-        self.win_raw = self.pg_raw[bt[pos // PAGE_SIZE], pos % PAGE_SIZE].unsqueeze(0).contiguous()
+        # window at page boundary P = last `window` raw tokens before P = snapshot of the prior page
+        self.win_raw = self.pg_raw[bt[P // PAGE_SIZE - 1]].unsqueeze(0).contiguous()
         if r:
             nb = P // r
             bp = torch.arange(nb, device = dev) * r
@@ -1162,11 +1164,14 @@ class DSV4Attention(DSV4Base):
     def _scatter_to_pages(self, bt: torch.Tensor, start_pos: int, seqlen: int, kv: torch.Tensor):
         """Write a prefill chunk's new raw KV + compressed blocks + (at a page-aligned end) the
         compressor accumulator snapshot into the paged store via block_table. bsz=1."""
-        P, S, r = start_pos, seqlen, self.ratio
+        P, S, r, win = start_pos, seqlen, self.ratio, self.window
         dev = self.pg_raw.device
         bt = bt.reshape(-1).to(dev)
-        pos = torch.arange(P, P + S, device = dev)
-        self.pg_raw[bt[pos // PAGE_SIZE], pos % PAGE_SIZE] = kv[0]
+        # write the window snapshot (last `window` raw tokens) of every page fully covered by this chunk
+        e = (P // PAGE_SIZE + 1) * PAGE_SIZE
+        while e <= P + S:
+            self.pg_raw[bt[e // PAGE_SIZE - 1]] = kv[0, e - win - P : e - P]
+            e += PAGE_SIZE
         aligned = (P + S) % PAGE_SIZE == 0
         if r:
             b0, b1 = P // r, (P + S) // r
