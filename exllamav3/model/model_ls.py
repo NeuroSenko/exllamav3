@@ -89,6 +89,10 @@ class Model_LSMixin(ABC):
                     "cache": cache,
                     "past_len": 0,
                     "batch_shape": (1, max_chunk_size),
+                    # Autosplit measurement forward: modules are mid-placement across devices, so any
+                    # cross-page gather/scatter (e.g. DSV4 native paging) would touch tensors that are
+                    # transiently on different devices. Marks this as a sizing-only pass.
+                    "autosplit_sim": True,
                 })
                 prepare_for_attn(torch.zeros((1, max_chunk_size), dtype = torch.long), params)
                 rl = [m for m in self if m.caps.get("recurrent_cache")]

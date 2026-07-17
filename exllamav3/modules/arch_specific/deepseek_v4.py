@@ -112,8 +112,9 @@ class CacheLayer_DSV4(CacheLayer):
         if r:
             nb = num_tokens // r
             da.pg_blk[to_page, :nb].copy_(sa.pg_blk[from_page, :nb], non_blocking = True)
-            da.pg_acc_kv[to_page].copy_(sa.pg_acc_kv[from_page], non_blocking = True)
-            da.pg_acc_sc[to_page].copy_(sa.pg_acc_sc[from_page], non_blocking = True)
+            if da.compressor.coff > 1:      # non-overlap compressors keep no per-page accumulator
+                da.pg_acc_kv[to_page].copy_(sa.pg_acc_kv[from_page], non_blocking = True)
+                da.pg_acc_sc[to_page].copy_(sa.pg_acc_sc[from_page], non_blocking = True)
         if da.indexer is not None:
             nb = num_tokens // r
             da.pg_iblk[to_page, :nb].copy_(sa.pg_iblk[from_page, :nb], non_blocking = True)
@@ -1082,7 +1083,6 @@ class DSV4Attention(DSV4Base):
     def alloc_paged(self, num_pages: int, device, dtype = torch.half):
         P = PAGE_SIZE
         self.num_pages = num_pages
-        self.paged = True
         self._build_freqs(num_pages * P, device)
         # Sliding-window snapshot per page: the last `window` raw KV of each page. The window at a
         # page boundary B is exactly the last `window` raw tokens before B, i.e. the snapshot of page
@@ -1091,13 +1091,19 @@ class DSV4Attention(DSV4Base):
         if self.ratio:
             bpp = P // self.ratio                                  # compressed blocks per page
             self.pg_blk = torch.zeros(num_pages, bpp, self.head_dim, dtype = dtype, device = device)
-            # compressor accumulator snapshot at each page's END boundary (overlap seed for the next
-            # block); tiny, and can't be re-derived from pooled blocks, so it is paged too.
+            # Compressor accumulator snapshot at each page's END boundary (overlap seed for the next
+            # block). Only overlapping compressors (coff > 1, i.e. ratio == 4) carry state across a
+            # block close; a non-overlapping one (ratio == 128, coff == 1) fully resets on close, and
+            # every page boundary (256) is a multiple of its ratio, so its accumulator is always empty
+            # there -- no snapshot needed (this would otherwise be the largest paged tensor: coff*ratio
+            # = 128 rows of fp32 per page). Gather resets it instead. Can't be re-derived from pooled
+            # blocks, so the overlapping case is paged.
             c = self.compressor
-            cd = c.coff * self.head_dim
-            self.pg_acc_kv = torch.zeros(num_pages, c.coff * self.ratio, cd, dtype = torch.float32, device = device)
-            self.pg_acc_sc = torch.full((num_pages, c.coff * self.ratio, cd), float("-inf"),
-                                        dtype = torch.float32, device = device)
+            if c.coff > 1:
+                cd = c.coff * self.head_dim
+                self.pg_acc_kv = torch.zeros(num_pages, c.coff * self.ratio, cd, dtype = torch.float32, device = device)
+                self.pg_acc_sc = torch.full((num_pages, c.coff * self.ratio, cd), float("-inf"),
+                                            dtype = torch.float32, device = device)
         if self.indexer is not None:
             ix = self.indexer
             ix.freqs_cis = self.freqs_cis
@@ -1107,6 +1113,9 @@ class DSV4Attention(DSV4Base):
             self.pg_iacc_kv = torch.zeros(num_pages, ic.coff * self.ratio, icd, dtype = torch.float32, device = device)
             self.pg_iacc_sc = torch.full((num_pages, ic.coff * self.ratio, icd), float("-inf"),
                                          dtype = torch.float32, device = device)
+        # Set only after every paged tensor is live: an OOM partway through must leave paged=False so
+        # the retry re-runs alloc_paged from scratch rather than the forward hitting a missing pg_*.
+        self.paged = True
 
     def reuse_checkpoint(self):
         """Snapshot the minimal state needed to later continue this layer from the current position
@@ -1150,9 +1159,15 @@ class DSV4Attention(DSV4Base):
             nb = P // r
             bp = torch.arange(nb, device = dev) * r
             self.compressor.kv_cache[:1, :nb] = self.pg_blk[bt[bp // PAGE_SIZE], (bp % PAGE_SIZE) // r]
-            lp = bt[P // PAGE_SIZE - 1]
-            self.compressor.kv_state[:1] = self.pg_acc_kv[lp]
-            self.compressor.score_state[:1] = self.pg_acc_sc[lp]
+            if self.compressor.coff > 1:
+                lp = bt[P // PAGE_SIZE - 1]
+                self.compressor.kv_state[:1] = self.pg_acc_kv[lp]
+                self.compressor.score_state[:1] = self.pg_acc_sc[lp]
+            else:
+                # non-overlapping compressor: accumulator is empty at every page boundary (see
+                # alloc_paged), so restore the reset state rather than a snapshot
+                self.compressor.kv_state[:1].zero_()
+                self.compressor.score_state[:1].fill_(float("-inf"))
         if self.indexer is not None:
             nb = P // r
             bp = torch.arange(nb, device = dev) * r
@@ -1167,10 +1182,17 @@ class DSV4Attention(DSV4Base):
         P, S, r, win = start_pos, seqlen, self.ratio, self.window
         dev = self.pg_raw.device
         bt = bt.reshape(-1).to(dev)
-        # write the window snapshot (last `window` raw tokens) of every page fully covered by this chunk
+        # write the window snapshot (last `window` raw tokens) of every page fully covered by this
+        # chunk. A prefill chunk carries all its tokens in kv, so the window ending at boundary e is
+        # kv[e-win : e]. A decode step (S == 1) uses attn.decode, which keeps the window in the ring
+        # buffer self.kv_cache; a page boundary is a multiple of win (128), so at that moment the ring
+        # is already chronological and self.kv_cache[0, :win] is exactly that snapshot.
         e = (P // PAGE_SIZE + 1) * PAGE_SIZE
         while e <= P + S:
-            self.pg_raw[bt[e // PAGE_SIZE - 1]] = kv[0, e - win - P : e - P]
+            if S == 1:
+                self.pg_raw[bt[e // PAGE_SIZE - 1]] = self.kv_cache[0, :win]
+            else:
+                self.pg_raw[bt[e // PAGE_SIZE - 1]] = kv[0, e - win - P : e - P]
             e += PAGE_SIZE
         aligned = (P + S) % PAGE_SIZE == 0
         if r:
@@ -1178,7 +1200,7 @@ class DSV4Attention(DSV4Base):
             if b1 > b0:
                 bp = torch.arange(b0, b1, device = dev) * r
                 self.pg_blk[bt[bp // PAGE_SIZE], (bp % PAGE_SIZE) // r] = self.compressor.kv_cache[0, b0:b1]
-            if aligned:
+            if aligned and self.compressor.coff > 1:
                 lp = bt[(P + S) // PAGE_SIZE - 1]
                 self.pg_acc_kv[lp] = self.compressor.kv_state[0]
                 self.pg_acc_sc[lp] = self.compressor.score_state[0]
@@ -1261,11 +1283,16 @@ class DSV4Attention(DSV4Base):
             self.alloc_cache(max(bsz, self.max_bsz), end_pos, x.device, x.dtype)
 
         # Native paging: reconstruct the working state from the paged store before a mid-sequence
-        # chunk (page-aligned start), and write the chunk back after. Guarded on a block_table being
+        # prefill chunk (page-aligned start), and write it back after. Guarded on a block_table being
         # present (generator path); direct/calibration forwards keep the contiguous path.
-        paged = self.paged and params.get("block_table") is not None
+        # Only a prefill chunk (seqlen > 1) gathers: it begins at a page boundary and may not continue
+        # the live module state (reuse jump / session switch). Decode (seqlen == 1) continues the live
+        # state carried from the prefill -- its start_pos is not page-aligned, so a gather there would
+        # be meaningless; it only scatters newly completed pages as it crosses their boundaries.
+        paged = self.paged and params.get("block_table") is not None \
+            and not params.get("autosplit_sim")
         pbt = params.get("block_table") if paged else None
-        if paged and start_pos > 0:
+        if paged and start_pos > 0 and seqlen > 1:
             self._gather_from_pages(pbt, start_pos)
 
         win, r, rd = self.window, self.ratio, self.rope_dim
@@ -1624,8 +1651,17 @@ class DSV4Block(DSV4Base):
 
         # A one-token step past the first: the only case where attention has no data-dependent
         # shapes left, so the whole sublayer -- mixers and attention together -- is one graph.
-        if graphed and x.shape[1] == 1 and start_pos > 0 and self.attn.kv_cache is not None \
-                and not self.attn.paged:
+        decode_step = x.shape[1] == 1 and start_pos > 0 and self.attn.kv_cache is not None
+        if decode_step and self.attn.paged:
+            # Native paging: run the same decode sublayer eagerly (graph capture is disabled because
+            # persisting a completed page has data-dependent control flow), then scatter any page this
+            # step just filled. Decode continues the live ring/compressor state -- no gather.
+            self.pos_buf.fill_(start_pos)
+            x = self._attn_sublayer(x)
+            bt = params.get("block_table")
+            if bt is not None:
+                self.attn._scatter_to_pages(bt, start_pos, 1, None)
+        elif graphed and decode_step:
             self.pos_buf.fill_(start_pos)
             g = self._graph("attn_sub", self._attn_sublayer, self.attn.state_tensors)
             x = g(x)
