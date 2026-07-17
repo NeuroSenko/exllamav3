@@ -8,6 +8,7 @@ from ..module import Module
 from ..linear import Linear
 from ..multilinear import MultiLinear
 from ...ext import exllamav3_ext as ext
+from ...constants import PAGE_SIZE
 from ..block_sparse_mlp import BlockSparseMLP
 from ..mlp import GatedMLP
 from ...cache.cache import CacheLayer
@@ -68,13 +69,20 @@ class CacheLayer_DSV4(CacheLayer):
     @override
     def alloc(self, device: torch.device):
         self.device = device
+        # Contiguous per-forward working buffers (attention math runs on these), plus the paged
+        # persistent store (dim-0 = physical page) that survives across requests and is shared /
+        # evicted by the pagetable. Phase 1 wires the paged store; the forward gather/scatter and
+        # native reuse land in later phases.
         self.attention.alloc_cache(1, self.max_num_tokens, device)
+        self.attention.alloc_paged(self.max_num_tokens // PAGE_SIZE, device)
 
     @override
     def free(self):
         self.device = None
         self.attention.kv_cache = None
         self.attention.freqs_cis = None
+        for a in ("pg_raw", "pg_blk", "pg_acc_kv", "pg_acc_sc", "pg_iblk", "pg_iacc_kv", "pg_iacc_sc"):
+            setattr(self.attention, a, None)
 
     @override
     def get_kv(self, cache_seqlens, block_table, sliding_window: int = -1) -> tuple:
@@ -90,19 +98,35 @@ class CacheLayer_DSV4(CacheLayer):
 
     @override
     def update_kv_direct(self, cache_seqlens, block_table, k, v, length):
-        pass                    # inert: the sparse attention writes its own buffers, not paged K/V
+        pass                    # the DSV4 forward scatters to pages itself (later phase)
 
     @override
     def copy_page(self, source, from_page: int, to_page: int, num_tokens: int):
-        pass                    # no prefix reuse in the bsz=1 path
+        # Relocate one page of DSV4 state (used by the pagetable for prefix reuse). Raw KV is per
+        # token; compressed blocks are ratio-reduced; accumulator snapshots are per-page boundary.
+        sa, da = source.attention, self.attention
+        r = da.ratio
+        da.pg_raw[to_page, :num_tokens].copy_(sa.pg_raw[from_page, :num_tokens], non_blocking = True)
+        if r:
+            nb = num_tokens // r
+            da.pg_blk[to_page, :nb].copy_(sa.pg_blk[from_page, :nb], non_blocking = True)
+            da.pg_acc_kv[to_page].copy_(sa.pg_acc_kv[from_page], non_blocking = True)
+            da.pg_acc_sc[to_page].copy_(sa.pg_acc_sc[from_page], non_blocking = True)
+        if da.indexer is not None:
+            nb = num_tokens // r
+            da.pg_iblk[to_page, :nb].copy_(sa.pg_iblk[from_page, :nb], non_blocking = True)
+            da.pg_iacc_kv[to_page].copy_(sa.pg_iacc_kv[from_page], non_blocking = True)
+            da.pg_iacc_sc[to_page].copy_(sa.pg_iacc_sc[from_page], non_blocking = True)
 
     @override
     def get_tensors(self):
-        return []               # excluded from defrag rotation; state is position- not page-indexed
+        a = self.attention
+        names = ("pg_raw", "pg_blk", "pg_acc_kv", "pg_acc_sc", "pg_iblk", "pg_iacc_kv", "pg_iacc_sc")
+        return [t for t in (getattr(a, n, None) for n in names) if t is not None]
 
     @override
     def storage_size(self):
-        return 0                # the attention owns and reports its own buffers
+        return sum(t.numel() * t.element_size() for t in self.get_tensors())
 
     @override
     def overhead_size(self):
@@ -1043,6 +1067,41 @@ class DSV4Attention(DSV4Base):
         if self.indexer is not None:
             s += self.indexer.state_tensors()
         return s
+
+    # --- Phase 1: native paging (storage behind CacheLayer_DSV4) -------------------------------
+    # Persistent per-page tensors indexed by PHYSICAL page (dim 0). The module's contiguous
+    # working buffers (self.kv_cache, compressor state) are gathered from / scattered to these
+    # pages via block_table around each forward. Every per-page datum is a deterministic function
+    # of the page's token ids, so once the pagetable shares a page by token-hash, the stored state
+    # is correct for reuse -- that is what makes native prefix reuse / multi-session sound. With an
+    # identity block_table over a fresh sequence this reproduces the old contiguous path exactly.
+
+    def alloc_paged(self, num_pages: int, device, dtype = torch.half):
+        P = PAGE_SIZE
+        self.num_pages = num_pages
+        self.paged = True
+        self._build_freqs(num_pages * P, device)
+        # raw KV per position -> the sliding window is gathered from here
+        self.pg_raw = torch.zeros(num_pages, P, self.head_dim, dtype = dtype, device = device)
+        if self.ratio:
+            bpp = P // self.ratio                                  # compressed blocks per page
+            self.pg_blk = torch.zeros(num_pages, bpp, self.head_dim, dtype = dtype, device = device)
+            # compressor accumulator snapshot at each page's END boundary (overlap seed for the next
+            # block); tiny, and can't be re-derived from pooled blocks, so it is paged too.
+            c = self.compressor
+            cd = c.coff * self.head_dim
+            self.pg_acc_kv = torch.zeros(num_pages, c.coff * self.ratio, cd, dtype = torch.float32, device = device)
+            self.pg_acc_sc = torch.full((num_pages, c.coff * self.ratio, cd), float("-inf"),
+                                        dtype = torch.float32, device = device)
+        if self.indexer is not None:
+            ix = self.indexer
+            ix.freqs_cis = self.freqs_cis
+            self.pg_iblk = torch.zeros(num_pages, P // self.ratio, ix.head_dim, dtype = dtype, device = device)
+            ic = ix.compressor
+            icd = ic.coff * ix.head_dim
+            self.pg_iacc_kv = torch.zeros(num_pages, ic.coff * self.ratio, icd, dtype = torch.float32, device = device)
+            self.pg_iacc_sc = torch.full((num_pages, ic.coff * self.ratio, icd), float("-inf"),
+                                         dtype = torch.float32, device = device)
 
     def reuse_checkpoint(self):
         """Snapshot the minimal state needed to later continue this layer from the current position
