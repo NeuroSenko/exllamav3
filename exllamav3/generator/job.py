@@ -994,6 +994,27 @@ class Job:
             if seq.prefill_complete:
                 continue
 
+            # DeepSeek-V4 append-only prefix reuse: on the first prefill of a fresh single sequence,
+            # continue the resident in-module state (left by the previous request) instead of
+            # replaying the shared prefix -- skip the matched prefix's forward passes and restore.
+            model = self.generator.model
+            if model.caps.get("dsv4_reuse") and not getattr(self, "_dsv4_reuse_decided", False) \
+                    and len(self.sequences) == 1 and seq.kv_position == 0:
+                self._dsv4_reuse_decided = True
+                reuse_tok = model.dsv4_reuse_tokens(seq.page_hashes)
+                # always leave the final page to actually run (there must be tokens to prefill/sample)
+                reuse_tok = min(reuse_tok, (len(seq.sequence_ids) - 1) // PAGE_SIZE * PAGE_SIZE)
+                if reuse_tok >= PAGE_SIZE:
+                    for pi in range(reuse_tok // PAGE_SIZE):
+                        page = seq.allocated_pages[pi]
+                        page.kv_position = PAGE_SIZE
+                        page.can_revert = False
+                    seq.kv_position = reuse_tok
+                    model.dsv4_restore()
+                    self.cached_pages += reuse_tok // PAGE_SIZE
+                else:
+                    model.dsv4_reset_reuse()
+
             cp_pos = self.recurrent_state.position if self.recurrent_state is not None else -1
 
             prefill_start = seq.kv_position
@@ -1140,6 +1161,11 @@ class Job:
                     self.generator.model.forward(input_ids = prefill_ids, params = params)
                 else:
                     self.generator.model.prefill(input_ids = prefill_ids, params = params)
+                    # DeepSeek-V4: whenever a prefill chunk lands on a page boundary, snapshot the
+                    # continuation state so a later request extending this prefix can reuse it.
+                    if self.generator.model.caps.get("dsv4_reuse") \
+                            and prefill_end % PAGE_SIZE == 0 and len(self.sequences) == 1:
+                        self.generator.model.dsv4_checkpoint(seq.page_hashes, prefill_end)
 
                 if self.generator.dflash_draft:
                     self.generator.draft_model.update_kv_from_target(

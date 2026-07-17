@@ -4,6 +4,7 @@ import torch
 
 from ..model.config import Config, no_default
 from ..model.model import Model
+from ..constants import PAGE_SIZE
 from ..modules.arch_specific.deepseek_v4 import DSV4Embedding, DSV4Block, DSV4Head
 
 
@@ -97,6 +98,16 @@ class DeepSeekV4Model(Model):
         # the attention handles). The compressed cache is tiny, so this costs little.
         self.caps["no_kv_reuse"] = True
 
+        # Append-only prefix reuse (dsv4_reuse cap): the running state IS restorable to a page
+        # boundary of the *resident* sequence -- the compressed block caches are append-only, so a
+        # prefix stays valid, and reuse_checkpoint/restore snapshot the small rolling window +
+        # accumulators. When a new request extends the resident sequence, the generator skips the
+        # shared prefix's prefill and continues from the checkpoint, instead of replaying it. Only
+        # the single-sequence, append-only case is handled; anything else falls back to full prefill.
+        self.caps["dsv4_reuse"] = True
+        self._dsv4_ckpt_hashes = None    # resident sequence's page-hash prefix at the checkpoint
+        self._dsv4_ckpt_pos = 0          # page-aligned position of the latest checkpoint
+
         self.modules += [DSV4Embedding(config, "embed")]
         self.first_block_idx = len(self.modules)
 
@@ -124,6 +135,42 @@ class DeepSeekV4Model(Model):
                 dev = device or m.attn.device
                 assert dev is not None, "load the model before allocating the cache"
                 m.attn.alloc_cache(max_bsz, max_seq, dev, dtype)
+
+    # --- Append-only prefix reuse (driven from Job.prefill) -------------------------------------
+
+    def _dsv4_attn_layers(self):
+        return [m.attn for m in self.modules if isinstance(m, DSV4Block)]
+
+    def dsv4_reset_reuse(self):
+        """Forget the resident checkpoint (a cold prefill is about to overwrite the module state)."""
+        self._dsv4_ckpt_hashes = None
+        self._dsv4_ckpt_pos = 0
+
+    def dsv4_checkpoint(self, page_hashes: list, pos: int):
+        """At a page boundary during prefill, snapshot every layer's continuation state and record
+        the resident sequence's page-hash prefix so a later request can be matched against it."""
+        for a in self._dsv4_attn_layers():
+            a.reuse_checkpoint()
+        self._dsv4_ckpt_hashes = list(page_hashes[:pos // PAGE_SIZE])
+        self._dsv4_ckpt_pos = pos
+
+    def dsv4_restore(self):
+        """Roll every layer back to the last checkpoint before continuing prefill from it."""
+        for a in self._dsv4_attn_layers():
+            a.reuse_restore()
+
+    def dsv4_reuse_tokens(self, page_hashes: list) -> int:
+        """Longest common page-prefix between a new prompt and the resident sequence, capped at the
+        checkpoint position. Returns a page-aligned token count that is safe to skip (the module
+        state is restorable to exactly there). 0 if nothing is reusable."""
+        res = self._dsv4_ckpt_hashes
+        if not res or not page_hashes:
+            return 0
+        limit = min(len(res), len(page_hashes), self._dsv4_ckpt_pos // PAGE_SIZE)
+        n = 0
+        while n < limit and res[n] == page_hashes[n]:
+            n += 1
+        return n * PAGE_SIZE
 
     @override
     def prepare_inputs(self, input_ids: torch.Tensor, params: dict) -> torch.Tensor:

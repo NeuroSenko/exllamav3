@@ -1151,6 +1151,16 @@ class DSV4Attention(DSV4Base):
         fake_quant_fp8(kv[..., :-rd], 64)
 
         if start_pos == 0:
+            # Fresh sequence: clear the running compressor/window state. The generator does not
+            # re-alloc the cache between requests, so without this a new prompt would inherit the
+            # previous sequence's accumulator residue (read back during decode -> wrong output).
+            self.win_raw = None
+            if self.compressor is not None:
+                self.compressor.kv_state.zero_()
+                self.compressor.score_state.fill_(float("-inf"))
+            if self.indexer is not None:
+                self.indexer.compressor.kv_state.zero_()
+                self.indexer.compressor.score_state.fill_(float("-inf"))
             if seqlen <= win:
                 self.kv_cache[:bsz, :seqlen] = kv
             else:
