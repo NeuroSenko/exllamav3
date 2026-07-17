@@ -1,6 +1,7 @@
 from __future__ import annotations
 from typing_extensions import override
 import math
+import os
 import torch
 import torch.nn.functional as F
 
@@ -74,7 +75,8 @@ class CacheLayer_DSV4(CacheLayer):
         # evicted by the pagetable. Phase 1 wires the paged store; the forward gather/scatter and
         # native reuse land in later phases.
         self.attention.alloc_cache(1, self.max_num_tokens, device)
-        self.attention.alloc_paged(self.max_num_tokens // PAGE_SIZE, device)
+        if os.environ.get("DSV4_PAGED", "0") == "1":     # native paging (opt-in until validated)
+            self.attention.alloc_paged(self.max_num_tokens // PAGE_SIZE, device)
 
     @override
     def free(self):
@@ -973,6 +975,7 @@ class DSV4Attention(DSV4Base):
         # (the ring buffer alone can't serve them -- it gets overwritten within the chunk).
         self.win_raw = None
         self._reuse_ckpt = None    # latest append-only reuse snapshot (reuse_checkpoint/restore)
+        self.paged = False         # native paging: forward reads/writes the paged store (alloc_paged)
 
     def load(self, device, **kwargs):
         self._load(device, {
@@ -1132,6 +1135,58 @@ class DSV4Attention(DSV4Base):
             self.indexer.compressor.kv_state.copy_(snap["i_kv"])
             self.indexer.compressor.score_state.copy_(snap["i_sc"])
 
+    def _gather_from_pages(self, bt: torch.Tensor, start_pos: int):
+        """Reconstruct the contiguous working state (window seed + compressed blocks + compressor
+        accumulator) for a prefill chunk at start_pos, reading from the paged store via block_table.
+        start_pos must be page-aligned. bsz=1."""
+        P, r, win = start_pos, self.ratio, self.window
+        dev = self.pg_raw.device
+        bt = bt.reshape(-1)
+        pos = torch.arange(P - win, P, device = dev)
+        self.win_raw = self.pg_raw[bt[pos // PAGE_SIZE], pos % PAGE_SIZE].unsqueeze(0).contiguous()
+        if r:
+            nb = P // r
+            bp = torch.arange(nb, device = dev) * r
+            self.compressor.kv_cache[:1, :nb] = self.pg_blk[bt[bp // PAGE_SIZE], (bp % PAGE_SIZE) // r]
+            lp = bt[P // PAGE_SIZE - 1]
+            self.compressor.kv_state[:1] = self.pg_acc_kv[lp]
+            self.compressor.score_state[:1] = self.pg_acc_sc[lp]
+        if self.indexer is not None:
+            nb = P // r
+            bp = torch.arange(nb, device = dev) * r
+            self.indexer.kv_cache[:1, :nb] = self.pg_iblk[bt[bp // PAGE_SIZE], (bp % PAGE_SIZE) // r]
+            lp = bt[P // PAGE_SIZE - 1]
+            self.indexer.compressor.kv_state[:1] = self.pg_iacc_kv[lp]
+            self.indexer.compressor.score_state[:1] = self.pg_iacc_sc[lp]
+
+    def _scatter_to_pages(self, bt: torch.Tensor, start_pos: int, seqlen: int, kv: torch.Tensor):
+        """Write a prefill chunk's new raw KV + compressed blocks + (at a page-aligned end) the
+        compressor accumulator snapshot into the paged store via block_table. bsz=1."""
+        P, S, r = start_pos, seqlen, self.ratio
+        dev = self.pg_raw.device
+        bt = bt.reshape(-1)
+        pos = torch.arange(P, P + S, device = dev)
+        self.pg_raw[bt[pos // PAGE_SIZE], pos % PAGE_SIZE] = kv[0]
+        aligned = (P + S) % PAGE_SIZE == 0
+        if r:
+            b0, b1 = P // r, (P + S) // r
+            if b1 > b0:
+                bp = torch.arange(b0, b1, device = dev) * r
+                self.pg_blk[bt[bp // PAGE_SIZE], (bp % PAGE_SIZE) // r] = self.compressor.kv_cache[0, b0:b1]
+            if aligned:
+                lp = bt[(P + S) // PAGE_SIZE - 1]
+                self.pg_acc_kv[lp] = self.compressor.kv_state[0]
+                self.pg_acc_sc[lp] = self.compressor.score_state[0]
+        if self.indexer is not None:
+            b0, b1 = P // r, (P + S) // r
+            if b1 > b0:
+                bp = torch.arange(b0, b1, device = dev) * r
+                self.pg_iblk[bt[bp // PAGE_SIZE], (bp % PAGE_SIZE) // r] = self.indexer.kv_cache[0, b0:b1]
+            if aligned:
+                lp = bt[(P + S) // PAGE_SIZE - 1]
+                self.pg_iacc_kv[lp] = self.indexer.compressor.kv_state[0]
+                self.pg_iacc_sc[lp] = self.indexer.compressor.score_state[0]
+
     def decode(self, x: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
         """One token, no data-dependent shapes or control flow, so it can be captured.
 
@@ -1197,6 +1252,14 @@ class DSV4Attention(DSV4Base):
         if self.kv_cache is None or self.max_bsz < bsz or self.max_seq < end_pos:
             assert start_pos == 0, "cannot grow the KV cache mid-sequence"
             self.alloc_cache(max(bsz, self.max_bsz), end_pos, x.device, x.dtype)
+
+        # Native paging: reconstruct the working state from the paged store before a mid-sequence
+        # chunk (page-aligned start), and write the chunk back after. Guarded on a block_table being
+        # present (generator path); direct/calibration forwards keep the contiguous path.
+        paged = self.paged and params.get("block_table") is not None
+        pbt = params.get("block_table") if paged else None
+        if paged and start_pos > 0:
+            self._gather_from_pages(pbt, start_pos)
 
         win, r, rd = self.window, self.ratio, self.rope_dim
         freqs = self.freqs_cis[start_pos : start_pos + seqlen]
@@ -1308,6 +1371,8 @@ class DSV4Attention(DSV4Base):
 
         if topk:
             self.last_topk = torch.cat(topk, dim = 1) if len(topk) > 1 else topk[0]
+        if paged:
+            self._scatter_to_pages(pbt, start_pos, seqlen, kv)
         return torch.cat(out, dim = 1) if len(out) > 1 else out[0]
 
 
