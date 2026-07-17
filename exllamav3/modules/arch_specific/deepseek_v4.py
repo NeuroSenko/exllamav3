@@ -948,6 +948,7 @@ class DSV4Attention(DSV4Base):
         # chunk's early queries can still see the sliding window that reaches into the previous chunk
         # (the ring buffer alone can't serve them -- it gets overwritten within the chunk).
         self.win_raw = None
+        self._reuse_ckpt = None    # latest append-only reuse snapshot (reuse_checkpoint/restore)
 
     def load(self, device, **kwargs):
         self._load(device, {
@@ -1042,6 +1043,35 @@ class DSV4Attention(DSV4Base):
         if self.indexer is not None:
             s += self.indexer.state_tensors()
         return s
+
+    def reuse_checkpoint(self):
+        """Snapshot the minimal state needed to later continue this layer from the current position
+        on a following request (append-only prefix reuse). Must be called at a page boundary, where
+        the sliding window is chronological and every compress block is closed. The compressed block
+        caches (compressor / indexer kv_cache) are append-only, so a prefix of them stays valid and
+        is not copied; only the rolling window (win_raw) and the compressors' block accumulators are
+        captured. Keeps a single, latest checkpoint."""
+        snap = {"win_raw": None if self.win_raw is None else self.win_raw.clone()}
+        if self.compressor is not None:
+            snap["c_kv"] = self.compressor.kv_state.clone()
+            snap["c_sc"] = self.compressor.score_state.clone()
+        if self.indexer is not None:
+            snap["i_kv"] = self.indexer.compressor.kv_state.clone()
+            snap["i_sc"] = self.indexer.compressor.score_state.clone()
+        self._reuse_ckpt = snap
+
+    def reuse_restore(self):
+        """Roll this layer's running state back to the last reuse_checkpoint(), discarding whatever
+        was computed past it (later blocks are recomputed identically by the continuation prefill).
+        The following forward() must be a chunk starting at the checkpoint position."""
+        snap = self._reuse_ckpt
+        self.win_raw = None if snap["win_raw"] is None else snap["win_raw"].clone()
+        if self.compressor is not None:
+            self.compressor.kv_state.copy_(snap["c_kv"])
+            self.compressor.score_state.copy_(snap["c_sc"])
+        if self.indexer is not None:
+            self.indexer.compressor.kv_state.copy_(snap["i_kv"])
+            self.indexer.compressor.score_state.copy_(snap["i_sc"])
 
     def decode(self, x: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
         """One token, no data-dependent shapes or control flow, so it can be captured.
