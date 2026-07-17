@@ -1141,7 +1141,7 @@ class DSV4Attention(DSV4Base):
         start_pos must be page-aligned. bsz=1."""
         P, r, win = start_pos, self.ratio, self.window
         dev = self.pg_raw.device
-        bt = bt.reshape(-1)
+        bt = bt.reshape(-1).to(dev)
         pos = torch.arange(P - win, P, device = dev)
         self.win_raw = self.pg_raw[bt[pos // PAGE_SIZE], pos % PAGE_SIZE].unsqueeze(0).contiguous()
         if r:
@@ -1164,7 +1164,7 @@ class DSV4Attention(DSV4Base):
         compressor accumulator snapshot into the paged store via block_table. bsz=1."""
         P, S, r = start_pos, seqlen, self.ratio
         dev = self.pg_raw.device
-        bt = bt.reshape(-1)
+        bt = bt.reshape(-1).to(dev)
         pos = torch.arange(P, P + S, device = dev)
         self.pg_raw[bt[pos // PAGE_SIZE], pos % PAGE_SIZE] = kv[0]
         aligned = (P + S) % PAGE_SIZE == 0
@@ -1246,6 +1246,8 @@ class DSV4Attention(DSV4Base):
             budget = self.cache_layers[0].max_num_tokens
             if self.kv_cache is None or self.max_seq < budget or self.max_bsz < bsz:
                 self.alloc_cache(max(bsz, self.max_bsz), budget, self.device or x.device, x.dtype)
+                if os.environ.get("DSV4_PAGED", "0") == "1" and not self.paged:
+                    self.alloc_paged(budget // PAGE_SIZE, self.device or x.device, x.dtype)
 
         # Quantization calibration drives modules directly and never calls alloc_cache, so the
         # cache is grown on demand. Only safe to (re)allocate at the start of a sequence.
